@@ -77,6 +77,15 @@ For the "Keybind Setting" sample:
 - Credits: The Keybind Control prefab currently uses an icon by [Icons8](https://icons8.com), which is subject to their [license](https://icons8.com/license) [terms](https://intercom.help/icons8-7fb7577e8170/en/articles/5534926-universal-multimedia-license-agreement-for-icons8)
 
 # Usage
+## Quick start (practical flow)
+1. **Install package** with Unity Package Manager using the repo URL.
+2. **Create a `SettingsAsset`** (`Create > Scriptable Objects > Zenvin > Settings Asset`).
+3. **Open the editor window** (`Window > Zenvin > Settings Asset Editor`) and add your settings/groups.
+4. **Initialize at runtime** by calling `SettingsAsset.Initialize()` once (for example from a bootstrap `MonoBehaviour`).
+5. **Read/write values** via direct references, `SettingReference<T>`, or by GUID lookup.
+6. **Apply or revert staged changes** with `ApplyValue`, `RevertValue`, `ApplyDirtySettings`, etc.
+7. **Persist values** by implementing/using an `ISerializer<T>` and calling `SerializeSettings` / `DeserializeSettings`.
+
 ### 1. Creating a Settings Asset
 A `SettingsAsset` will hold all of your individual Settings and Settings Groups. \
 To create one, simply use the create menu \
@@ -98,11 +107,181 @@ Generally speaking, there are 3 different ways of referencing Settings:
 - Wrapped in a `SettingReference<T>` instance, whose value is assigned in the editor. This has the advantage that a default value can be given, even if the Setting is `null`.
 - Accessed by its `GUID` using `SettingsAsset.TryGetSettingByGUID(string, out SettingBase)`, assuming that the containing `SettingsAsset` has been initialized.
 
+#### Referencing Settings from your own scripts (important)
+If fields like these stay `None` in the Inspector:
+
+```csharp
+[SerializeField] private SettingBase<int> graphicsQuality;
+[SerializeField] private SettingBase<float> masterVolume;
+[SerializeField] private SettingBase<float> sensHorizontal;
+[SerializeField] private SettingBase<bool> invertMouse;
+```
+
+prefer using the concrete built-in types:
+
+```csharp
+[SerializeField] private IntSetting graphicsQuality;
+[SerializeField] private FloatSetting masterVolume;
+[SerializeField] private FloatSetting sensHorizontal;
+[SerializeField] private BoolSetting invertMouse;
+```
+
+Alternative: use wrappers if you want fallback values:
+
+```csharp
+[SerializeField] private SettingReference<int> graphicsQuality;
+[SerializeField] private SettingReference<float> masterVolume;
+```
+
+Also ensure the referenced Setting objects are actual children/sub-assets of a `SettingsAsset` (created in the Settings Editor Window) and that your project has no compile errors, otherwise the object picker may appear empty.
+
+#### Correct runtime lookup example
+When looking up by GUID in code, use `SettingBase<int>` (or `IntSetting`) for quality, **not** `SettingBase<IntSetting>`:
+
+```csharp
+using UnityEngine;
+using Zenvin.Settings.Framework;
+
+public class SettingsApplier : MonoBehaviour
+{
+    [SerializeField] private SettingsAsset settingsAsset;
+
+    private SettingBase<int> graphicsQuality;
+    private SettingBase<float> masterVolume;
+    private SettingBase<float> sensHorizontal;
+    private SettingBase<bool> invertMouse;
+
+    [SerializeField] private string graphicsGuid;
+    [SerializeField] private string masterVolumeGuid;
+    [SerializeField] private string sensHorizontalGuid;
+    [SerializeField] private string invertMouseGuid;
+
+    private void Awake()
+    {
+        if (settingsAsset == null) return;
+
+        settingsAsset.Initialize(); // call once
+
+        settingsAsset.TryGetSettingByGUID<int>(graphicsGuid, out graphicsQuality);
+        settingsAsset.TryGetSettingByGUID<float>(masterVolumeGuid, out masterVolume);
+        settingsAsset.TryGetSettingByGUID<float>(sensHorizontalGuid, out sensHorizontal);
+        settingsAsset.TryGetSettingByGUID<bool>(invertMouseGuid, out invertMouse);
+    }
+
+    public void CommitSettings()
+    {
+        graphicsQuality?.ApplyValue();
+        masterVolume?.ApplyValue();
+        sensHorizontal?.ApplyValue();
+        invertMouse?.ApplyValue();
+    }
+}
+```
+
 Each Setting object contains 2 essential values that are managed by the Framework:
 - `CurrentValue`: The value that is currently **applied** to the Setting.
 - `CachedValue`: The value that the Setting will have once applied.
 
-To get a Setting's value, you would usually poll `CurrentValue`. This can be done either continuously, or every time `SettingBase<T>.OnValueApplied` is invoked.
+To get a Setting's value, you would usually poll `CurrentValue`.
+
+#### What `SetValue` and `ApplyValue` actually do
+- `SetValue(T)` only changes the Setting's **`CachedValue`** and marks it as dirty.
+- `ApplyValue()` copies `CachedValue` to **`CurrentValue`** (the applied value) and clears dirty state.
+- This means `ApplyValue()` updates the Setting object itself; it does **not** automatically call Unity APIs like `AudioMixer.SetFloat` or `QualitySettings.SetQualityLevel` unless you hook that behavior in.
+
+#### How to react to changes (and update real systems)
+The package does provide change notifications via `SettingBase<T>.ValueChanged`.
+
+`mode` tells you what happened:
+- `Set`: `CachedValue` changed (staged, not applied yet)
+- `Apply`: `CurrentValue` changed (committed)
+- `Initialize`: initial value assigned during asset initialization
+- `Reset`, `Revert`, `Deserialize`, `Notify`, `Prevent`: other change paths
+
+```csharp
+public class SettingWatcher : MonoBehaviour {
+    [SerializeField] private BoolSetting invertMouse;
+    [SerializeField] private IntSetting graphicsQuality;
+
+    private bool lastInvert;
+    private int lastQuality;
+
+    private void OnEnable () {
+        if (invertMouse != null) {
+            lastInvert = invertMouse.CurrentValue;
+            invertMouse.ValueChanged += OnInvertChanged;
+        }
+
+        if (graphicsQuality != null) {
+            lastQuality = graphicsQuality.CurrentValue;
+            graphicsQuality.ValueChanged += OnQualityChanged;
+        }
+    }
+
+    private void OnDisable () {
+        if (invertMouse != null)
+            invertMouse.ValueChanged -= OnInvertChanged;
+        if (graphicsQuality != null)
+            graphicsQuality.ValueChanged -= OnQualityChanged;
+    }
+
+    private void OnInvertChanged (SettingBase.ValueChangeMode mode) {
+        if (mode != SettingBase.ValueChangeMode.Apply && mode != SettingBase.ValueChangeMode.Initialize)
+            return;
+
+        bool current = invertMouse.CurrentValue;
+        if (current != lastInvert) {
+            Debug.Log ($"InvertMouse changed: {lastInvert} -> {current}");
+            lastInvert = current;
+        }
+    }
+
+    private void OnQualityChanged (SettingBase.ValueChangeMode mode) {
+        if (mode != SettingBase.ValueChangeMode.Apply && mode != SettingBase.ValueChangeMode.Initialize)
+            return;
+
+        int current = graphicsQuality.CurrentValue;
+        if (current != lastQuality) {
+            Debug.Log ($"GraphicsQuality changed: {lastQuality} -> {current}");
+            QualitySettings.SetQualityLevel (current, true);
+            lastQuality = current;
+        }
+    }
+}
+```
+
+Example (AudioMixer binding):
+
+```csharp
+public class MasterVolumeBinder : MonoBehaviour {
+    [SerializeField] private SettingBase<float> masterVolumeSetting;
+    [SerializeField] private AudioMixer mixer;
+    [SerializeField] private string exposedParam = "MasterVolume";
+
+    private void OnEnable () {
+        if (masterVolumeSetting == null) return;
+        masterVolumeSetting.ValueChanged += OnMasterVolumeChanged;
+
+        // Sync once in case the setting was already initialized/applied.
+        ApplyToMixer (masterVolumeSetting.CurrentValue);
+    }
+
+    private void OnDisable () {
+        if (masterVolumeSetting != null)
+            masterVolumeSetting.ValueChanged -= OnMasterVolumeChanged;
+    }
+
+    private void OnMasterVolumeChanged (SettingBase.ValueChangeMode mode) {
+        if (mode == SettingBase.ValueChangeMode.Apply || mode == SettingBase.ValueChangeMode.Initialize)
+            ApplyToMixer (masterVolumeSetting.CurrentValue);
+    }
+
+    private void ApplyToMixer (float linearValue) {
+        float db = Mathf.Log10 (Mathf.Max (0.0001f, linearValue)) * 20f;
+        mixer.SetFloat (exposedParam, db);
+    }
+}
+```
 
 
 # Known Issues
@@ -194,6 +373,56 @@ This interface implements the following four methods, which can be used to respo
 See [JSON File Serializer](./Runtime/Framework/Serialization/JSON/JsonFileSerializer.cs) or [Binary File Serializer](./Runtime/Framework/Serialization/Binary/BinaryFileSerializer.cs) for examples on how to implement the interface.
 
 Note that none of the above methods will be invoked, if the serialization/deserialization fails instantly, due to the executing `SettingsAsset` not being initialized.
+
+### Practical example: save an applied `IntSetting` and load it on next start
+The built-in `IntSetting` already implements `ISerializable<JObject>` and stores its `CurrentValue` as `"value"` in JSON. This means it can be saved/loaded through `JsonFileSerializer` without creating a custom serializer.
+
+```csharp
+using System.IO;
+using UnityEngine;
+using Newtonsoft.Json.Linq;
+using Zenvin.Settings.Framework;
+using Zenvin.Settings.Framework.Serialization;
+
+public class IntSettingAutoSave : MonoBehaviour {
+    [SerializeField] private SettingsAsset settingsAsset;
+    [SerializeField] private IntSetting targetSetting;
+
+    private JsonFileSerializer serializer;
+
+    private void Awake () {
+        if (settingsAsset == null || targetSetting == null)
+            return;
+
+        settingsAsset.Initialize();
+
+        string path = Path.Combine (Application.persistentDataPath, "settings.json");
+        serializer = new JsonFileSerializer (path);
+
+        // Load last applied value from previous session.
+        settingsAsset.DeserializeSettings<JObject> (serializer);
+
+        // Save whenever this setting gets applied.
+        targetSetting.ValueChanged += OnTargetSettingChanged;
+    }
+
+    private void OnDestroy () {
+        if (targetSetting != null)
+            targetSetting.ValueChanged -= OnTargetSettingChanged;
+    }
+
+    private void OnTargetSettingChanged (SettingBase.ValueChangeMode mode) {
+        if (mode == SettingBase.ValueChangeMode.Apply)
+            settingsAsset.SerializeSettings<JObject> (serializer);
+    }
+}
+```
+
+Flow summary:
+1. User changes value (`SetValue`) and confirms (`ApplyValue`).
+2. `ValueChanged` fires with mode `Apply`.
+3. `SerializeSettings<JObject>` writes all JSON-serializable settings to the file via `JsonFileSerializer` callbacks.
+4. On next launch, `DeserializeSettings<JObject>` reads the file and reapplies saved values.
 
 # Loading external Settings
 The Framework allows loading one or multiple Settings and Setting Groups from one or several JSON strings.
